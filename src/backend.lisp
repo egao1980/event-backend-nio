@@ -3,9 +3,13 @@
 ;;; JVM NIO Selector event loop for ABCL (java.nio.channels.Selector).
 ;;; register-io accepts a java.nio.channels.SelectableChannel (not an OS fd int).
 
-#-abcl
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (warn "event-backend-nio: designed for ABCL; other impls lack JVM NIO interop."))
+  (define-condition non-abcl-warning (style-warning simple-condition) ()
+    (:documentation "Signaled off ABCL: JVM NIO entry points signal
+UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
+  #-abcl
+  (warn 'non-abcl-warning
+        :format-control "event-backend-nio: designed for ABCL; other impls lack JVM NIO interop."))
 
 (defclass nio-backend (event-backend)
   ()
@@ -97,6 +101,7 @@
     (shiftf (slot-value loop accessor) nil)))
 
 (defun %wakeup (loop)
+  (declare (ignorable loop))
   #+abcl
   (ignore-errors (%jcall "wakeup" (nio-loop-selector loop))))
 
@@ -173,6 +178,7 @@
 
 (defmethod register-io ((backend nio-backend) (loop nio-loop) fd direction callback &key)
   "FD must be a java.nio.channels.SelectableChannel (non-blocking)."
+  (declare (ignorable fd direction callback))
   (%assert-open loop)
   #+abcl
   (progn
@@ -191,15 +197,14 @@
       (%wakeup loop)
       h))
   #-abcl
-  (progn
-    (declare (ignore fd direction callback))
-    (error 'unsupported-operation :operation 'register-io
-           :message "event-backend-nio requires ABCL")))
+  (error 'unsupported-operation :operation 'register-io
+                                :message "event-backend-nio requires ABCL"))
 
 (defmethod update-io ((backend nio-backend) (handle nio-handle) direction &key callback)
+  (declare (ignorable direction callback))
   (unless (eq (nio-handle-kind handle) :io)
     (error 'unsupported-operation :operation 'update-io
-           :message "update-io only applies to IO handles"))
+                                  :message "update-io only applies to IO handles"))
   #+abcl
   (let ((key (nio-handle-key handle)))
     (unless key
@@ -211,10 +216,8 @@
     (%wakeup (event-handle-loop handle))
     handle)
   #-abcl
-  (progn
-    (declare (ignore direction callback))
-    (error 'unsupported-operation :operation 'update-io
-           :message "event-backend-nio requires ABCL")))
+  (error 'unsupported-operation :operation 'update-io
+                                :message "event-backend-nio requires ABCL"))
 
 (defun %drain-handles (handles)
   (dolist (h (nreverse handles))
@@ -278,6 +281,7 @@
   loop)
 
 (defmethod run ((backend nio-backend) (loop nio-loop) &key (stop-when-idle t))
+  (declare (ignorable stop-when-idle))
   (%assert-open loop)
   (setf (nio-loop-stop-p loop) nil)
   (with-event-loop-var (loop)
@@ -304,5 +308,6 @@
                  (%jcall "select" sel timeout))))
         (%process-selected loop)))
     #-abcl
-    (error 'unsupported-operation :operation 'run))
+    (error 'unsupported-operation :operation 'run
+                                  :message "event-backend-nio requires ABCL"))
   loop)
