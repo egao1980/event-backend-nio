@@ -1,5 +1,5 @@
 (defsystem "event-backend-nio"
-  :version "0.1.2"
+  :version "0.1.3"
   :description "JVM NIO Selector backend for event-protocol (ABCL)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -18,7 +18,8 @@
   :pathname "tests"
   :serial t
   :components ((:file "package")
-               (:file "conformance"))
+               (:file "conformance")
+               (:file "non-abcl"))
   :perform (test-op (o c)
              (unless (symbol-call :event-backend-nio/tests :run-conformance)
                (error "event-protocol/conformance failed against nio"))))

@@ -4,7 +4,9 @@
 (in-package #:event-backend-nio/tests)
 
 (defun run-conformance ()
-  "Set backend maker and run shared event-protocol/conformance suite."
+  "Set backend maker and run shared event-protocol/conformance suite.
+Off ABCL, run this package's checks that JVM-only entry points signal
+UNSUPPORTED-OPERATION."
   #+abcl
   (progn
     (setf event-protocol/conformance:*test-backend-maker*
@@ -12,5 +14,5 @@
     (rove:run (asdf:find-system "event-protocol/conformance")))
   #-abcl
   (progn
-    (format t "~&; event-backend-nio tests skipped (ABCL only)~%")
-    t))
+    (format t "~&; event-backend-nio conformance skipped (ABCL only)~%")
+    (rove:run-suite :event-backend-nio/tests)))
