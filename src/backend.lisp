@@ -279,24 +279,29 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
                        (warn "nio io callback error: ~A" e)))))))))
 
 (defmethod stop ((backend nio-backend) (loop nio-loop))
-  (setf (nio-loop-stop-p loop) t)
+  (bt:with-lock-held ((nio-loop-lock loop))
+    (setf (nio-loop-stop-p loop) t))
   (%wakeup loop)
   loop)
+
+(defun %take-stop (loop)
+  "Consume a stop only when RUN observes it."
+  (bt:with-lock-held ((nio-loop-lock loop))
+    (shiftf (nio-loop-stop-p loop) nil)))
 
 (defmethod run ((backend nio-backend) (loop nio-loop) &key (stop-when-idle t))
   (declare (ignorable stop-when-idle))
   (%assert-open loop)
-  (setf (nio-loop-stop-p loop) nil)
   (with-event-loop-var (loop)
     #+abcl
     (let ((sel (nio-loop-selector loop)))
       (loop
-        (when (nio-loop-stop-p loop)
+        (when (%take-stop loop)
           (return))
         (%drain-handles (%steal-queue loop 'defer-queue))
         (%drain-wake loop)
         (%fire-due-timers loop)
-        (when (nio-loop-stop-p loop)
+        (when (%take-stop loop)
           (return))
         (when (and stop-when-idle (%idle-p loop))
           (return))
