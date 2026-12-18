@@ -9,8 +9,10 @@ Off ABCL, run this package's checks that JVM-only entry points signal
 UNSUPPORTED-OPERATION."
   #+abcl
   (progn
+    (assert (typep (funcall event-protocol:*default-event-backend-maker*)
+                   'event-protocol:event-backend))
     (setf event-protocol/conformance:*test-backend-maker*
-          (lambda () (event-backend-nio:make-nio-backend)))
+          #'event-backend-nio:make-nio-backend)
     (rove:run (asdf:find-system "event-protocol/conformance")))
   #-abcl
   (progn
