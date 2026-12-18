@@ -1,5 +1,10 @@
 # event-backend-nio
 
+On ABCL, loading NIO registers `make-nio-backend` when no default exists.
+Loading libuv takes precedence in either load order.
+`run-promise` and `await` can then create a loop on demand. Explicit backend
+choices and dynamic bindings still take priority.
+
 JVM **NIO `Selector`** backend for [`event-protocol`](https://github.com/egao1980/event-protocol). **ABCL-only.**
 
 ## Why

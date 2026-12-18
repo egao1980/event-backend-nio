@@ -23,6 +23,9 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
   #+abcl
   (make-instance 'nio-backend))
 
+#+abcl
+(register-event-backend-maker #'make-nio-backend)
+
 (defclass nio-loop (event-loop)
   ((selector :initarg :selector :reader nio-loop-selector)
    (lock :initform (bt:make-lock "nio-loop") :reader nio-loop-lock)
