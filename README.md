@@ -26,6 +26,8 @@ On the JVM, `java.nio` beats libuv-via-JNA (no FFI trampoline). This is the ABCL
 
 `submit` with no `:executor` uses a per-loop [`cl-stack-executors`](https://github.com/egao1980/cl-stack-executors) thread pool. Pass a function of one thunk to override.
 
+A default `run` waits for `submit` tasks and their callbacks (0.1.5, [#14](https://github.com/egao1980/event-backend-nio/issues/14)). A thunk that never returns keeps it going; `stop` ends it.
+
 ## Tests
 
 ```bash

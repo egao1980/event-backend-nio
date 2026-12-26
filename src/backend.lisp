@@ -92,7 +92,7 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
 
 (defun %assert-open (loop)
   (when (nio-loop-closed-p loop)
-    (error "nio loop is closed"))
+    (error 'event-loop-error :loop loop :message "nio loop is closed"))
   loop)
 
 (defun %push-queue (loop accessor fn)
@@ -253,12 +253,15 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
           (max 0 (ceiling (* 1000d0 (- (nio-handle-deadline h) (%now)))))))))
 
 (defun %idle-p (loop)
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (and (null (nio-loop-defer-queue loop))
-         (null (nio-loop-wake-queue loop))
-         (null (nio-loop-timers loop))
-         (zerop (nio-loop-io-count loop))
-         (not (nio-loop-stop-p loop)))))
+  "True when nothing is left that can call back on LOOP. Submitted work is looked
+at first: a task queues its callback, then stops counting."
+  (and (not (submitted-work-p loop))
+       (bt:with-lock-held ((nio-loop-lock loop))
+         (and (null (nio-loop-defer-queue loop))
+              (null (nio-loop-wake-queue loop))
+              (null (nio-loop-timers loop))
+              (zerop (nio-loop-io-count loop))
+              (not (nio-loop-stop-p loop))))))
 
 #+abcl
 (defun %process-selected (loop)
@@ -307,9 +310,8 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
           (return))
         (let ((timeout (%next-timeout-ms loop)))
           (cond ((null timeout)
-                 (if (and stop-when-idle (zerop (nio-loop-io-count loop)))
-                     (return)
-                     (%jcall "select" sel)))
+                 ;; IO, submitted work or a STOP: each of them wakes the selector.
+                 (%jcall "select" sel))
                 ((zerop timeout)
                  (%jcall "selectNow" sel))
                 (t
