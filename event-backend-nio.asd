@@ -1,9 +1,9 @@
 (defsystem "event-backend-nio"
-  :version "0.1.5"
+  :version "0.2.0"
   :description "JVM NIO Selector backend for event-protocol (ABCL)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "event-protocol" "0.9.0") "bordeaux-threads" "cl-stack-executors")
+  :depends-on ((:version "event-protocol" "0.11.0") (:version "concurrency-protocol" "0.1.0") "cl-stack-executors")
   :serial t
   :pathname "src"
   :components ((:file "package")

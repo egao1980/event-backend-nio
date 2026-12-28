@@ -8,6 +8,5 @@
   (:export #:nio-backend
            #:make-nio-backend
            #:nio-loop
-           #:close-loop
            #:wake-call))
 (in-package #:event-backend-nio)
