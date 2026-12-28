@@ -28,12 +28,11 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
 
 (defclass nio-loop (event-loop)
   ((selector :initarg :selector :reader nio-loop-selector)
-   (lock :initform (bt:make-lock "nio-loop") :reader nio-loop-lock)
+   (lock :initform (stack-concurrency:make-lock :name "nio-loop") :reader nio-loop-lock)
    (defer-queue :initform nil :accessor nio-loop-defer-queue)
-   (wake-queue :initform nil :accessor nio-loop-wake-queue)
    (timers :initform nil :accessor nio-loop-timers) ; sorted by deadline ascending
-   (stop-p :initform nil :accessor nio-loop-stop-p)
-   (closed :initform nil :accessor nio-loop-closed-p)
+   (stop-p :initform nil :accessor nio-loop-stop-p
+           :documentation "True once the RUN in progress was told to return.")
    (io-count :initform 0 :accessor nio-loop-io-count)
    (submit-pool :initform nil :accessor nio-loop-submit-pool)))
 
@@ -45,17 +44,20 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
    (direction :initarg :direction :accessor nio-handle-direction :initform nil)))
 
 (defun %ensure-submit-pool (loop)
-  (or (nio-loop-submit-pool loop)
-      (setf (nio-loop-submit-pool loop)
-            (make-thread-pool
-             :name (format nil "event-submit-~A"
-                           (backend-name (event-loop-backend loop)))))))
+  "LOOP's submit pool, made on first use, and never once a close has begun."
+  (with-open-event-loop (loop)
+    (or (nio-loop-submit-pool loop)
+        (setf (nio-loop-submit-pool loop)
+              (make-thread-pool
+               :name (format nil "event-submit-~A"
+                             (backend-name (event-loop-backend loop))))))))
 
 (defun %shutdown-submit-pool (loop)
-  (let ((pool (nio-loop-submit-pool loop)))
+  "Stop LOOP's submit pool without joining it: a worker ends when its thunk
+returns, and thunks not started never run."
+  (let ((pool (shiftf (nio-loop-submit-pool loop) nil)))
     (when pool
-      (executor-shutdown pool :wait t)
-      (setf (nio-loop-submit-pool loop) nil))))
+      (executor-shutdown pool :wait nil))))
 
 (defun %now ()
   (/ (get-internal-real-time) (float internal-time-units-per-second 1d0)))
@@ -76,57 +78,36 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
   (error 'unsupported-operation :operation 'make-event-loop
          :message "event-backend-nio requires ABCL"))
 
-(defun close-loop (loop)
-  "Close the Selector and mark LOOP closed."
+(defmethod break-event-loop ((backend nio-backend) (loop nio-loop))
+  (setf (nio-loop-stop-p loop) t))
+
+(defmethod cancel-event-handles ((backend nio-backend) (loop nio-loop))
   (%shutdown-submit-pool loop)
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (unless (nio-loop-closed-p loop)
-      (setf (nio-loop-closed-p loop) t
-            (nio-loop-stop-p loop) t
-            (nio-loop-defer-queue loop) nil
-            (nio-loop-wake-queue loop) nil
-            (nio-loop-timers loop) nil)
-      #+abcl
-      (ignore-errors (%jcall "close" (nio-loop-selector loop)))))
-  loop)
+  (stack-concurrency:with-lock ((nio-loop-lock loop))
+    (setf (nio-loop-defer-queue loop) nil
+          (nio-loop-timers loop) nil)))
 
-(defun %assert-open (loop)
-  (when (nio-loop-closed-p loop)
-    (error 'event-loop-error :loop loop :message "nio loop is closed"))
-  loop)
-
-(defun %push-queue (loop accessor fn)
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (push fn (slot-value loop accessor))))
-
-(defun %steal-queue (loop accessor)
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (shiftf (slot-value loop accessor) nil)))
-
-(defun %wakeup (loop)
-  (declare (ignorable loop))
+(defmethod release-event-loop ((backend nio-backend) (loop nio-loop))
+  "Closing the Selector cancels the keys REGISTER-IO made."
   #+abcl
-  (ignore-errors (%jcall "wakeup" (nio-loop-selector loop))))
+  (%jcall "close" (nio-loop-selector loop)))
 
-(defmethod wake-call ((backend nio-backend) (loop nio-loop) function)
-  "Enqueue FUNCTION and wake LOOP (thread-safe)."
-  (declare (ignore backend))
-  (%assert-open loop)
-  (%push-queue loop 'wake-queue function)
-  (%wakeup loop)
-  function)
+(defun %take-deferred (loop)
+  "LOOP's deferred handles, oldest first; the queue is left empty."
+  (stack-concurrency:with-lock ((nio-loop-lock loop))
+    (nreverse (shiftf (nio-loop-defer-queue loop) nil))))
 
-(defmethod wake ((backend nio-backend) (loop nio-loop))
-  (%assert-open loop)
-  (%wakeup loop)
-  loop)
+(defmethod signal-event-loop ((backend nio-backend) (loop nio-loop))
+  #+abcl
+  (%jcall "wakeup" (nio-loop-selector loop)))
 
 (defmethod defer ((backend nio-backend) (loop nio-loop) function &key)
-  (%assert-open loop)
+  (check-event-loop-open loop)
   (let ((h (make-instance 'nio-handle
                           :loop loop :kind :defer :fn function)))
-    (%push-queue loop 'defer-queue h)
-    (%wakeup loop)
+    (stack-concurrency:with-lock ((nio-loop-lock loop))
+      (push h (nio-loop-defer-queue loop)))
+    (wake backend loop)
     h))
 
 (defun %insert-timer (loop handle)
@@ -139,30 +120,34 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
           (append (subseq timers 0 pos) (list handle) (subseq timers pos)))))
 
 (defmethod sleep* ((backend nio-backend) (loop nio-loop) seconds &key callback)
-  (%assert-open loop)
+  (check-event-loop-open loop)
   (let* ((sec (max 0d0 (float seconds 1d0)))
          (h (make-instance 'nio-handle
                            :loop loop
                            :kind :timer
-                           :fn callback
+                           :fn (or callback (lambda ()))
                            :deadline (+ (%now) sec))))
-    (bt:with-lock-held ((nio-loop-lock loop))
+    (stack-concurrency:with-lock ((nio-loop-lock loop))
       (%insert-timer loop h))
-    (%wakeup loop)
+    (wake backend loop)
     h))
 
 (defmethod cancel ((backend nio-backend) (handle nio-handle))
   (call-next-method)
-  #+abcl
-  (when (eq (nio-handle-kind handle) :io)
-    (let ((key (nio-handle-key handle)))
-      (when key
-        (ignore-errors (%jcall "cancel" key))
-        (setf (nio-handle-key handle) nil)
-        (let ((loop (event-handle-loop handle)))
-          (when (and loop (not (nio-loop-closed-p loop)))
-            (decf (nio-loop-io-count loop))
-            (ignore-errors (%jcall "selectNow" (nio-loop-selector loop))))))))
+  (let ((loop (event-handle-loop handle)))
+    (case (nio-handle-kind handle)
+      ;; A canceled timer is no work: a default RUN does not wait for it.
+      (:timer
+       (stack-concurrency:with-lock ((nio-loop-lock loop))
+         (setf (nio-loop-timers loop) (remove handle (nio-loop-timers loop)))))
+      #+abcl
+      (:io
+       (let ((key (shiftf (nio-handle-key handle) nil)))
+         (when key
+           (ignore-errors (%jcall "cancel" key))
+           (unless (event-loop-closed-p loop)
+             (decf (nio-loop-io-count loop))
+             (ignore-errors (%jcall "selectNow" (nio-loop-selector loop)))))))))
   handle)
 
 (defun %direction-ops (direction)
@@ -182,10 +167,11 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
 (defmethod register-io ((backend nio-backend) (loop nio-loop) fd direction callback &key)
   "FD must be a java.nio.channels.SelectableChannel (non-blocking)."
   (declare (ignorable fd direction callback))
-  (%assert-open loop)
+  (check-event-loop-open loop)
   #+abcl
   (progn
-    (unless (java:jinstance-of-p fd (java:jclass "java.nio.channels.SelectableChannel"))
+    (unless (and (java:java-object-p fd)
+                 (java:jinstance-of-p fd (java:jclass "java.nio.channels.SelectableChannel")))
       (error 'event-io-error
              :message "nio register-io expects a SelectableChannel"))
     (when (%jcall "isBlocking" fd)
@@ -197,7 +183,7 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
            (key (%jcall "register" fd (nio-loop-selector loop) ops h)))
       (setf (nio-handle-key h) key)
       (incf (nio-loop-io-count loop))
-      (%wakeup loop)
+      (wake backend loop)
       h))
   #-abcl
   (error 'unsupported-operation :operation 'register-io
@@ -216,108 +202,81 @@ UNSUPPORTED-OPERATION there. A style warning so COMPILE-FILE still succeeds."))
       (setf (nio-handle-fn handle) callback))
     (setf (nio-handle-direction handle) direction)
     (%jcall "interestOps" key (%direction-ops direction))
-    (%wakeup (event-handle-loop handle))
+    (wake backend (event-handle-loop handle))
     handle)
   #-abcl
   (error 'unsupported-operation :operation 'update-io
                                 :message "event-backend-nio requires ABCL"))
 
-(defun %drain-handles (handles)
-  (dolist (h (nreverse handles))
-    (when (and (not (event-handle-canceled-p h)) (nio-handle-fn h))
-      (handler-case (funcall (nio-handle-fn h))
-        (error (e) (warn "nio callback error: ~A" e))))))
+(defun %call-handles (loop kind handles)
+  (loop for h in handles
+        until (event-loop-closed-p loop)
+        unless (event-handle-canceled-p h)
+          do (call-event-callback loop kind (nio-handle-fn h))))
 
-(defun %drain-wake (loop)
-  (dolist (fn (nreverse (%steal-queue loop 'wake-queue)))
-    (handler-case (funcall fn)
-      (error (e) (warn "nio wake callback error: ~A" e)))))
-
-(defun %fire-due-timers (loop)
-  (let ((now (%now)) due)
-    (bt:with-lock-held ((nio-loop-lock loop))
+(defun %take-due-timers (loop)
+  "The timers of LOOP that are due, earliest first; they are timers of LOOP no more."
+  (let ((now (%now)))
+    (stack-concurrency:with-lock ((nio-loop-lock loop))
       (loop for h = (first (nio-loop-timers loop))
             while (and h (<= (nio-handle-deadline h) now))
-            do (pop (nio-loop-timers loop))
-               (push h due)))
-    (%drain-handles due)))
+            collect (pop (nio-loop-timers loop))))))
 
 (defun %next-timeout-ms (loop)
-  "Milliseconds until next timer, or NIL if none, or 0 if overdue/defer pending."
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (when (or (nio-loop-defer-queue loop) (nio-loop-wake-queue loop))
-      (return-from %next-timeout-ms 0))
+  "Milliseconds until next timer, or NIL if none, or 0 if overdue/defer pending.
+A WAKE-CALL queued meanwhile has woken the selector: its next select returns at once."
+  (stack-concurrency:with-lock ((nio-loop-lock loop))
     (let ((h (first (nio-loop-timers loop))))
-      (if (null h)
-          nil
-          (max 0 (ceiling (* 1000d0 (- (nio-handle-deadline h) (%now)))))))))
+      (cond ((nio-loop-defer-queue loop) 0)
+            (h (max 0 (ceiling (* 1000d0 (- (nio-handle-deadline h) (%now))))))))))
 
 (defun %idle-p (loop)
-  "True when nothing is left that can call back on LOOP. Submitted work is looked
-at first: a task queues its callback, then stops counting."
-  (and (not (submitted-work-p loop))
-       (bt:with-lock-held ((nio-loop-lock loop))
+  "True when nothing is left that can call back on LOOP."
+  (and (not (event-loop-work-pending-p loop))
+       (stack-concurrency:with-lock ((nio-loop-lock loop))
          (and (null (nio-loop-defer-queue loop))
-              (null (nio-loop-wake-queue loop))
               (null (nio-loop-timers loop))
-              (zerop (nio-loop-io-count loop))
-              (not (nio-loop-stop-p loop))))))
+              (zerop (nio-loop-io-count loop))))))
 
 #+abcl
 (defun %process-selected (loop)
   (let* ((sel (nio-loop-selector loop))
          (keys (%jcall "selectedKeys" sel))
          (iter (%jcall "iterator" keys)))
-    (loop while (%jcall "hasNext" iter)
+    (loop while (and (not (event-loop-closed-p loop))
+                     (%jcall "hasNext" iter))
           do (let* ((key (%jcall "next" iter))
                     (h (%jcall "attachment" key)))
                (%jcall "remove" iter)
                (when (and (typep h 'nio-handle)
                           (not (event-handle-canceled-p h))
                           (nio-handle-fn h))
-                 (let ((ok (%jcall "isValid" key)))
-                   (handler-case
-                       (funcall (nio-handle-fn h) (if ok :ok :error))
-                     (error (e)
-                       (warn "nio io callback error: ~A" e)))))))))
-
-(defmethod stop ((backend nio-backend) (loop nio-loop))
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (setf (nio-loop-stop-p loop) t))
-  (%wakeup loop)
-  loop)
-
-(defun %take-stop (loop)
-  "Consume a stop only when RUN observes it."
-  (bt:with-lock-held ((nio-loop-lock loop))
-    (shiftf (nio-loop-stop-p loop) nil)))
+                 (call-event-callback loop "io" (nio-handle-fn h)
+                                      (if (%jcall "isValid" key) :ok :error)))))))
 
 (defmethod run ((backend nio-backend) (loop nio-loop) &key (stop-when-idle t))
   (declare (ignorable stop-when-idle))
-  (%assert-open loop)
-  (with-event-loop-var (loop)
-    #+abcl
-    (let ((sel (nio-loop-selector loop)))
-      (loop
-        (when (%take-stop loop)
-          (return))
-        (%drain-handles (%steal-queue loop 'defer-queue))
-        (%drain-wake loop)
-        (%fire-due-timers loop)
-        (when (%take-stop loop)
-          (return))
-        (when (and stop-when-idle (%idle-p loop))
-          (return))
-        (let ((timeout (%next-timeout-ms loop)))
-          (cond ((null timeout)
-                 ;; IO, submitted work or a STOP: each of them wakes the selector.
-                 (%jcall "select" sel))
-                ((zerop timeout)
-                 (%jcall "selectNow" sel))
-                (t
-                 (%jcall "select" sel timeout))))
-        (%process-selected loop)))
-    #-abcl
-    (error 'unsupported-operation :operation 'run
-                                  :message "event-backend-nio requires ABCL"))
-  loop)
+  #+abcl
+  (with-event-loop-run (backend loop)
+    (unwind-protect
+         (loop with selector = (nio-loop-selector loop)
+               do (%call-handles loop "defer" (%take-deferred loop))
+                  (run-wake-calls loop)
+               until (nio-loop-stop-p loop)
+               do (%call-handles loop "timer" (%take-due-timers loop))
+               until (or (nio-loop-stop-p loop)
+                         (and stop-when-idle (%idle-p loop)))
+               do (let ((timeout (%next-timeout-ms loop)))
+                    (cond ((null timeout)
+                           ;; IO, submitted work or a STOP: each of them wakes the selector.
+                           (%jcall "select" selector))
+                          ((zerop timeout)
+                           (%jcall "selectNow" selector))
+                          (t
+                           (%jcall "select" selector timeout))))
+                  (%process-selected loop)
+               until (nio-loop-stop-p loop))
+      (setf (nio-loop-stop-p loop) nil)))
+  #-abcl
+  (error 'unsupported-operation :operation 'run
+                                :message "event-backend-nio requires ABCL"))
